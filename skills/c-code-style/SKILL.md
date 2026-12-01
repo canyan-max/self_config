@@ -11,17 +11,18 @@ description: 编写或修改自研 C/H 代码时，遵循变量命名前缀及�
 - 新建文件的文件头、分区和保护宏同时遵循项目 `c-header-template` skill。该 skill 管文件布局，本 skill 管代码规范，.clang-format 管排版；用户明确要求的文件头布局优先于 formatter 默认行为。
 
 ## 变量命名
-- 普通全局变量使用 `g_` 前缀，包括文件作用域的 static 变量，例如 `g_adc_count`、`g_adc_running`。`g_` 是命名约定，不改变变量的作用域或链接属性；普通局部变量不加 `g_`。
+- 非指针变量按声明区分：显式 `static` 变量使用 `s_`（文件作用域和函数内均适用），例如 `s_adc_count`；非 `static` 的文件作用域变量使用 `g_`，例如 `g_adc_total`；普通局部变量不加这两个前缀。前缀只用于命名，不改变作用域或链接属性。
 - 数据指针变量使用 `p_` 前缀，例如 `p_adc_buffer`。
 - 函数指针变量使用 `pf_` 前缀，即使类型通过 typedef 隐藏了指针形式，例如 `plat_adc_callback_t pf_adc_callback`。
-- 前缀按函数指针 `pf_`、数据指针 `p_`、普通全局变量 `g_` 的顺序选择，不叠加成 `g_p_` 或 `g_pf_`。const、volatile 不改变前缀选择。
+- 指针优先按类型使用 `pf_` 或 `p_`，即使声明为 `static` 也不叠加 `s_` 或 `g_`。`const`、`volatile` 不改变前缀选择。
 - 用户确认的声明示例：
 
 ```c
 static volatile uint16_t *p_adc_buffer;
-static uint16_t g_adc_count;
+static uint16_t s_adc_count;
 static plat_adc_callback_t pf_adc_callback;
-static volatile uint8_t g_adc_running;
+static volatile uint8_t s_adc_running;
+uint16_t g_adc_total;
 ```
 
 - 其他命名要求暂沿用模块已有风格。新增或修改变量时遵循上述规则；既有变量仅在任务涉及或用户要求时重命名，并同步所有引用，不改变类型、作用域或逻辑。
@@ -45,7 +46,7 @@ static uint16_t get_u16_be(const uint8_t *p_data)
 - 例如 get_u16_be 读取两个字节时，除空指针检查外还必须由长度参数或明确的调用契约保证至少两个可读字节。
 - 入口检查的排版遵循 `.clang-format`，禁止为了简短把 if 和 return 等执行语句合并成一行。
 ## 条件比较
-- 相等、不等比较的一侧为常量时，将常量写在左侧，例如 `NULL == p_buffer`、`NULL != pf_callback`、`0U == count`、`0U != g_adc_running`。
+- 相等、不等比较的一侧为常量时，将常量写在左侧，例如 `NULL == p_buffer`、`NULL != pf_callback`、`0U == count`、`0U != s_adc_running`。
 - 保留常量的类型后缀及原有表达式含义；运算符两侧空格及长条件换行由 `.clang-format` 处理，不照抄示例中缺失或多余的空格。
 - 调整比较方向时保留所有校验条件，不因缩短示例而删除 callback 空指针、通道数量或指针对齐检查。
 
@@ -89,11 +90,11 @@ typedef enum PLAT_DCMI_EVENT_T {
 } plat_dcmi_event_t;
 ```
 ## 重点要求
-- 代码以 80 列为换行目标（`ColumnLimit: 80`）；长条件、参数列表等按 formatter 规则换行，不通过压缩空格或改写逻辑凑列宽。
+- 代码以 100 列为换行目标（`ColumnLimit: 100`）；长条件、参数列表等按 formatter 规则换行，不通过压缩空格或改写逻辑凑列宽。
 - if、else、for、while、do 的语句体必须加大括号，即使只有一条语句；else if 链保留常规结构。大括号位置遵循 `.clang-format`，禁止把条件和执行语句合在一行。
 - 当前 formatter 配置不保证自动补齐大括号，编写或修改时主动补齐；添加时保持原有 else 归属和控制流程，不顺带修改无关代码。
 - 缩进、空格、对齐、指针及换行行为交给 `.clang-format`，不手工另立冲突规则。
-- 80 列是格式化目标，不保证所有行硬截断；不可拆分的字符串、标识符及模板分隔注释不得为凑列宽而破坏内容。
+- 100 列是格式化目标，不保证所有行硬截断；不可拆分的字符串、标识符及模板分隔注释不得为凑列宽而破坏内容。
 
 ## 初始化、边界及状态处理
 - 全局变量及文件作用域 static 变量需要零值或空指针初值时可以省略显式初始化，使用 C 的静态存储期默认初始化；需要非零初值时显式指定。此规则不适用于自动存储期局部变量，也不覆盖 no-init 等特殊链接段的启动约定。

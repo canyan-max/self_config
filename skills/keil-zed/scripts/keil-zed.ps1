@@ -69,7 +69,6 @@ try {
     if (!$UV4) { $UV4 = $config['uv4'] }
     if (!$ArmInclude) { $ArmInclude = $config['arm_include'] }
     if (!$CmsisInclude) { $CmsisInclude = $config['cmsis_include'] }
-    if (!$Cpu -and $Target -ceq $config['target']) { $Cpu = $config['cpu'] }
     if (!$PSBoundParameters.ContainsKey('ArmccCompat') -and $config.ContainsKey('armcc_compat')) {
         $ArmccCompat = [bool]$config['armcc_compat']
     }
@@ -90,97 +89,122 @@ try {
     $selected = @($targets | Where-Object { (Node-Text $_ 'TargetName') -ceq $Target })
     if (1 -ne $selected.Count) { throw "Target name must be unique: $Target" }
     $targetNode = $selected[0]
-    if (!$Cpu) {
-        $cpuText = Node-Text $targetNode 'TargetOption/TargetCommonOption/Cpu'
-        if ($cpuText -match 'CPUTYPE\("(Cortex-[^"]+)"\)') {
-            $Cpu = $Matches[1].ToLowerInvariant().Replace('+', 'plus')
-        } else { throw 'Cannot infer CPU. Supply -Cpu, for example cortex-m0plus.' }
-    }
-    if (!$ArmInclude -and $UV4) {
-        $keilRoot = Split-Path -Parent (Split-Path -Parent $UV4)
-        $candidate = Join-Path $keilRoot 'ARM/ARMCLANG/include'
-        if (Test-Path -LiteralPath $candidate) { $ArmInclude = $candidate }
-    }
-    if (!$ArmInclude -or !(Test-Path -LiteralPath (Join-Path $ArmInclude 'stdint.h'))) {
-        throw 'Set -ArmInclude to the installed Keil ARMCLANG/include directory containing stdint.h.'
-    }
-    $ArmInclude = Full-Path $Root $ArmInclude
-    $analysisCompiler = Full-Path $ArmInclude '../bin/armclang.exe'
-    if (!(Test-Path -LiteralPath $analysisCompiler)) { throw "Compiler not found: $analysisCompiler" }
-    $cmsisPackage = $xml.SelectSingleNode('/Project/RTE/packages/package[@vendor="ARM" and @name="CMSIS"]')
-    if (!$CmsisInclude -and $null -ne $cmsisPackage -and $UV4) {
-        $toolsIni = Join-Path (Split-Path -Parent (Split-Path -Parent $UV4)) 'TOOLS.INI'
-        if (Test-Path -LiteralPath $toolsIni) {
-            # Read only the pack path; TOOLS.INI can contain private license data.
-            $packLine = Get-Content -LiteralPath $toolsIni | Where-Object { $_ -match '^RTEPATH=' } | Select-Object -First 1
-            if ($packLine) {
-                $packRoot = ($packLine -replace '^RTEPATH=', '').Trim().Trim('"')
-                $CmsisInclude = Join-Path $packRoot "ARM/CMSIS/$($cmsisPackage.GetAttribute('version'))/CMSIS/Core/Include"
+    if ('Flash' -ne $Action) {
+        $databasePath = Join-Path $Root 'compile_commands.json'
+        $relativeProject = [IO.Path]::GetRelativePath($Root, $projectPath).Replace('\', '/')
+        $sameTarget = $relativeProject -ceq $config['project'] -and $Target -ceq $config['target']
+        if (!$Cpu -and $sameTarget) { $Cpu = $config['cpu_override'] }
+        $cpuOverride = $Cpu
+        $rteInclude = Join-Path $projectDir "RTE/_$Target"
+        $rteExists = Test-Path -LiteralPath $rteInclude -PathType Container
+        $projectHash = (Get-FileHash -LiteralPath $projectPath).Hash
+        $scriptHash = (Get-FileHash -LiteralPath $PSCommandPath).Hash
+        $refreshDatabase = $Action -in @('Setup', 'Database') -or
+            !(Test-Path -LiteralPath $databasePath -PathType Leaf) -or !$sameTarget -or
+            $projectPath -cne $config['database_project_path'] -or
+            $projectHash -cne $config['project_hash'] -or $scriptHash -cne $config['script_hash'] -or
+            $UV4 -cne $config['uv4'] -or $ArmInclude -cne $config['arm_include'] -or
+            $CmsisInclude -cne $config['cmsis_include'] -or
+            [bool]$ArmccCompat -ne [bool]$config['armcc_compat'] -or
+            [string]$cpuOverride -cne [string]$config['cpu_override'] -or
+            $rteExists -ne $config['rte_exists']
+        if ($refreshDatabase) {
+            if (!$Cpu) {
+                $cpuText = Node-Text $targetNode 'TargetOption/TargetCommonOption/Cpu'
+                if ($cpuText -match 'CPUTYPE\("(Cortex-[^"]+)"\)') {
+                    $Cpu = $Matches[1].ToLowerInvariant().Replace('+', 'plus')
+                } elseif ($sameTarget -and !$config.ContainsKey('cpu_override') -and $config['cpu']) {
+                    $Cpu = $config['cpu']
+                    $cpuOverride = $Cpu
+                } else { throw 'Cannot infer CPU. Supply -Cpu, for example cortex-m0plus.' }
             }
-        }
-    }
-    if ($null -ne $cmsisPackage -and (!$CmsisInclude -or !(Test-Path -LiteralPath $CmsisInclude))) {
-        throw 'Project uses CMSIS. Supply -CmsisInclude matching its Keil pack version.'
-    }
-    if ($CmsisInclude) { $CmsisInclude = Full-Path $Root $CmsisInclude }
-    $database = [Collections.Generic.List[object]]::new()
-    $seenFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($group in $targetNode.SelectNodes('Groups/Group')) {
-        if ('0' -eq (Node-Text $group 'GroupOption/CommonProperty/IncludeInBuild')) { continue }
-        foreach ($file in $group.SelectNodes('Files/File')) {
-            if ('0' -eq (Node-Text $file 'FileOption/CommonProperty/IncludeInBuild')) { continue }
-            $filePath = Full-Path $projectDir (Node-Text $file 'FilePath')
-            if ([IO.Path]::GetExtension($filePath) -notin @('.c', '.cpp', '.cc', '.cxx')) { continue }
-            if (!$seenFiles.Add($filePath)) { throw "Duplicate source with ambiguous flags: $filePath" }
-            if (!(Test-Path -LiteralPath $filePath)) { throw "Source not found: $filePath" }
-            $argsList = [Collections.Generic.List[string]]::new()
-            foreach ($arg in @($analysisCompiler, '--target=arm-none-eabi', "-mcpu=$Cpu", '-mthumb')) {
-                $argsList.Add($arg)
+            if (!$ArmInclude -and $UV4) {
+                $keilRoot = Split-Path -Parent (Split-Path -Parent $UV4)
+                $candidate = Join-Path $keilRoot 'ARM/ARMCLANG/include'
+                if (Test-Path -LiteralPath $candidate) { $ArmInclude = $candidate }
             }
-            if ('.c' -eq [IO.Path]::GetExtension($filePath)) {
-                $argsList.Add('-std=c99')
+            if (!$ArmInclude -or !(Test-Path -LiteralPath (Join-Path $ArmInclude 'stdint.h'))) {
+                throw 'Set -ArmInclude to the installed Keil ARMCLANG/include directory containing stdint.h.'
             }
-            $argsList.Add('-fms-extensions')
-            $argsList.Add('-isystem'); $argsList.Add($ArmInclude)
-            if ($ArmccCompat) {
-                $compatInclude = Full-Path $PSScriptRoot '../assets/clangd-compat'
-                if (!(Test-Path -LiteralPath $compatInclude)) { throw 'Missing skill compatibility headers; copy the complete skill.' }
-                $argsList.Add('-I'); $argsList.Add($compatInclude)
-            }
-            if ($CmsisInclude) { $argsList.Add('-I'); $argsList.Add($CmsisInclude) }
-            $rteInclude = Join-Path $projectDir "RTE/_$Target"
-            if (Test-Path -LiteralPath $rteInclude) { $argsList.Add('-I'); $argsList.Add($rteInclude) }
-            $controls = @(
-                $targetNode.SelectSingleNode('TargetOption/TargetArmAds/Cads/VariousControls'),
-                $group.SelectSingleNode('GroupOption/GroupArmAds/Cads/VariousControls'),
-                $file.SelectSingleNode('FileOption/FileArmAds/Cads/VariousControls')
-            )
-            foreach ($control in $controls) {
-                foreach ($define in (Split-Defines (Node-Text $control 'Define'))) { $argsList.Add("-D$define") }
-                foreach ($undefine in (Split-Defines (Node-Text $control 'Undefine'))) { $argsList.Add("-U$undefine") }
-                foreach ($include in ((Node-Text $control 'IncludePath') -split ';')) {
-                    if ($include.Trim()) {
-                        $includePath = Full-Path $projectDir $include.Trim().Trim('"')
-                        if (!(Test-Path -LiteralPath $includePath -PathType Container)) {
-                            throw "Include directory not found: $includePath"
-                        }
-                        $argsList.Add('-I'); $argsList.Add($includePath)
+            $ArmInclude = Full-Path $Root $ArmInclude
+            $analysisCompiler = Full-Path $ArmInclude '../bin/armclang.exe'
+            if (!(Test-Path -LiteralPath $analysisCompiler)) { throw "Compiler not found: $analysisCompiler" }
+            $cmsisPackage = $xml.SelectSingleNode('/Project/RTE/packages/package[@vendor="ARM" and @name="CMSIS"]')
+            if (!$CmsisInclude -and $null -ne $cmsisPackage -and $UV4) {
+                $toolsIni = Join-Path (Split-Path -Parent (Split-Path -Parent $UV4)) 'TOOLS.INI'
+                if (Test-Path -LiteralPath $toolsIni) {
+                    # Read only the pack path; TOOLS.INI can contain private license data.
+                    $packLine = Get-Content -LiteralPath $toolsIni | Where-Object { $_ -match '^RTEPATH=' } | Select-Object -First 1
+                    if ($packLine) {
+                        $packRoot = ($packLine -replace '^RTEPATH=', '').Trim().Trim('"')
+                        $CmsisInclude = Join-Path $packRoot "ARM/CMSIS/$($cmsisPackage.GetAttribute('version'))/CMSIS/Core/Include"
                     }
                 }
             }
-            $argsList.Add('-c'); $argsList.Add($filePath)
-            $database.Add(@{ directory = $projectDir.Replace('\', '/'); file = $filePath; arguments = $argsList.ToArray() })
+            if ($null -ne $cmsisPackage -and (!$CmsisInclude -or !(Test-Path -LiteralPath $CmsisInclude))) {
+                throw 'Project uses CMSIS. Supply -CmsisInclude matching its Keil pack version.'
+            }
+            if ($CmsisInclude) { $CmsisInclude = Full-Path $Root $CmsisInclude }
+            $database = [Collections.Generic.List[object]]::new()
+            $seenFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($group in $targetNode.SelectNodes('Groups/Group')) {
+                if ('0' -eq (Node-Text $group 'GroupOption/CommonProperty/IncludeInBuild')) { continue }
+                foreach ($file in $group.SelectNodes('Files/File')) {
+                    if ('0' -eq (Node-Text $file 'FileOption/CommonProperty/IncludeInBuild')) { continue }
+                    $filePath = Full-Path $projectDir (Node-Text $file 'FilePath')
+                    if ([IO.Path]::GetExtension($filePath) -notin @('.c', '.cpp', '.cc', '.cxx')) { continue }
+                    if (!$seenFiles.Add($filePath)) { throw "Duplicate source with ambiguous flags: $filePath" }
+                    if (!(Test-Path -LiteralPath $filePath)) { throw "Source not found: $filePath" }
+                    $argsList = [Collections.Generic.List[string]]::new()
+                    foreach ($arg in @($analysisCompiler, '--target=arm-none-eabi', "-mcpu=$Cpu", '-mthumb')) {
+                        $argsList.Add($arg)
+                    }
+                    if ('.c' -eq [IO.Path]::GetExtension($filePath)) {
+                        $argsList.Add('-std=c99')
+                    }
+                    $argsList.Add('-fms-extensions')
+                    $argsList.Add('-isystem'); $argsList.Add($ArmInclude)
+                    if ($ArmccCompat) {
+                        $compatInclude = Full-Path $PSScriptRoot '../assets/clangd-compat'
+                        if (!(Test-Path -LiteralPath $compatInclude)) { throw 'Missing skill compatibility headers; copy the complete skill.' }
+                        $argsList.Add('-I'); $argsList.Add($compatInclude)
+                    }
+                    if ($CmsisInclude) { $argsList.Add('-I'); $argsList.Add($CmsisInclude) }
+                    if ($rteExists) { $argsList.Add('-I'); $argsList.Add($rteInclude) }
+                    $controls = @(
+                        $targetNode.SelectSingleNode('TargetOption/TargetArmAds/Cads/VariousControls'),
+                        $group.SelectSingleNode('GroupOption/GroupArmAds/Cads/VariousControls'),
+                        $file.SelectSingleNode('FileOption/FileArmAds/Cads/VariousControls')
+                    )
+                    foreach ($control in $controls) {
+                        foreach ($define in (Split-Defines (Node-Text $control 'Define'))) { $argsList.Add("-D$define") }
+                        foreach ($undefine in (Split-Defines (Node-Text $control 'Undefine'))) { $argsList.Add("-U$undefine") }
+                        foreach ($include in ((Node-Text $control 'IncludePath') -split ';')) {
+                            if ($include.Trim()) {
+                                $includePath = Full-Path $projectDir $include.Trim().Trim('"')
+                                if (!(Test-Path -LiteralPath $includePath -PathType Container)) {
+                                    throw "Include directory not found: $includePath"
+                                }
+                                $argsList.Add('-I'); $argsList.Add($includePath)
+                            }
+                        }
+                    }
+                    $argsList.Add('-c'); $argsList.Add($filePath)
+                    $database.Add(@{ directory = $projectDir.Replace('\', '/'); file = $filePath; arguments = $argsList.ToArray() })
+                }
+            }
+            if (0 -eq $database.Count) { throw "No C/C++ sources in target: $Target" }
+            Write-Json $databasePath $database.ToArray()
+            $config = @{
+                project = $relativeProject; database_project_path = $projectPath
+                project_hash = $projectHash; script_hash = $scriptHash; rte_exists = $rteExists
+                target = $Target; uv4 = $UV4; arm_include = $ArmInclude; cmsis_include = $CmsisInclude; cpu = $Cpu
+                armcc_compat = [bool]$ArmccCompat; cpu_override = $cpuOverride
+            }
+            Write-Json $configPath $config
+            Write-Host "clangd: $Target, $($database.Count) sources -> root compile_commands.json"
         }
     }
-    if (0 -eq $database.Count) { throw "No C/C++ sources in target: $Target" }
-    Write-Json (Join-Path $Root 'compile_commands.json') $database.ToArray()
-    $config = @{
-        project = [IO.Path]::GetRelativePath($Root, $projectPath).Replace('\', '/')
-        target = $Target; uv4 = $UV4; arm_include = $ArmInclude; cmsis_include = $CmsisInclude; cpu = $Cpu
-        armcc_compat = [bool]$ArmccCompat
-    }
-    Write-Json $configPath $config
-    Write-Host "clangd: $Target, $($database.Count) sources -> root compile_commands.json"
 
     if ('Setup' -eq $Action) {
         $settingsPath = Join-Path $zedDir 'settings.json'
@@ -210,7 +234,7 @@ try {
                 $taskCommand = '& ''C:/Program Files/PowerShell/7/pwsh.exe'' -NoProfile -File "' +
                     '$ZED_WORKTREE_ROOT/' + $relativeScript + '" -Root "$ZED_WORKTREE_ROOT" -Action ' +
                     $operation + " -Target '$quotedName'"
-                $tasks += @{
+                $task = @{
                     label = "Keil: $operation [$name]"
                     command = $taskCommand
                     cwd = '$ZED_WORKTREE_ROOT'
@@ -218,6 +242,11 @@ try {
                     allow_concurrent_runs = $false; use_new_terminal = $false
                     reveal = 'always'; hide = 'never'; save = 'all'
                 }
+                if ($operation -in @('Build', 'Rebuild', 'Flash')) {
+                    $task.show_summary = $false
+                    $task.show_command = $false
+                }
+                $tasks += $task
             }
         }
         Backup-File $tasksPath
@@ -238,11 +267,35 @@ try {
             if ($value.Contains('"')) { throw 'Keil arguments may not contain double quotes.' }
         }
         $processArgs = "-j0 $mode `"$projectPath`" -t `"$Target`" -o `"$logPath`""
+        $isFlash = 'Flash' -eq $Action
+        $printedLength = 0
+        if ($isFlash) {
+            Write-Host "Keil Flash starting: $Target"
+            $flashTimer = [Diagnostics.Stopwatch]::StartNew()
+        }
         $process = Start-Process -FilePath $UV4 -ArgumentList $processArgs -WorkingDirectory $projectDir -WindowStyle Hidden -PassThru
+        if ($isFlash) {
+            while (!$process.WaitForExit(2000)) {
+                # Keil can buffer the log or hold it open for exclusive writing.
+                $snapshot = Get-Content -LiteralPath $logPath -Raw -ErrorAction SilentlyContinue
+                $completeLength = 0
+                if ($snapshot) {
+                    $completeLength = $snapshot.LastIndexOf("`n") + 1
+                    if ($snapshot.Length -lt $printedLength) { $printedLength = 0 }
+                }
+                if ($completeLength -gt $printedLength) {
+                    Write-Host $snapshot.Substring($printedLength, $completeLength - $printedLength).TrimEnd()
+                    $printedLength = $completeLength
+                } else {
+                    Write-Host "Keil Flash in progress: $([int][math]::Floor($flashTimer.Elapsed.TotalSeconds)) s elapsed"
+                }
+            }
+        }
         $process.WaitForExit()
         if (!(Test-Path -LiteralPath $logPath)) { throw "Keil produced no log (exit $($process.ExitCode))." }
-        $log = Get-Content -LiteralPath $logPath -Raw
-        Write-Host $log
+        $log = [string](Get-Content -LiteralPath $logPath -Raw)
+        if (!$isFlash -or $log.Length -lt $printedLength) { $printedLength = 0 }
+        if ($log.Length -gt $printedLength) { Write-Host $log.Substring($printedLength).TrimEnd() }
         if ($process.ExitCode -notin @(0, 1) -or $log -match '\b[1-9][0-9]* Error\(s\)') {
             throw "Keil $Action failed (exit $($process.ExitCode)). Log: $logPath"
         }

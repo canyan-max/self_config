@@ -12,7 +12,7 @@ BreakBeforeBraces: Attach
 IndentExternBlock: NoIndent
 
 # 列宽限制
-ColumnLimit: 80
+ColumnLimit: 100
 
 
 # 控制语句括号前加空格：if (x)  for (...)；函数调用不加

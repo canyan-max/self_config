@@ -32,7 +32,7 @@ Setup 会生成：
 - `.zed/tasks.json`：每个 Target 的 Database、Build、Rebuild、Flash 任务；保留非 `Keil: ` 前缀的已有任务，修改前备份。
 - `.zed/keil.local.json`：当前 Target 和本机路径，不应随工程提交或跨机器照搬。
 
-在 Zed 命令面板中执行 `task: spawn`，选择 `Keil: Database [目标]` 切换编辑板型；必要时执行 `editor: restart language server`。Build/Rebuild/Flash 也会先为所选 Target 更新数据库。Database 不编译、不烧录；Build 只编译；Rebuild 全量编译；**只有 Flash 才下载到硬件，不因设置编辑器而执行它**。
+在 Zed 命令面板中执行 `task: spawn`，选择 `Keil: Database [目标]` 切换编辑板型或强制刷新数据库；必要时执行 `editor: restart language server`。Setup 和 Database 总会刷新；Build/Rebuild 仅在数据库缺失、工程或 Target 改变、生成脚本或相关配置变化时刷新。Flash 不刷新数据库、不切换 clangd 的 Target。Database 不编译、不烧录；Build 只编译；Rebuild 全量编译；**只有 Flash 才下载到硬件，不因设置编辑器而执行它**。
 
 也可以直接运行：
 
@@ -42,6 +42,26 @@ Setup 会生成：
 ```
 
 任务使用 `C:/Program Files/PowerShell/7/pwsh.exe`。本机配置自动记住上次目标；从本工程以外调用时传 `-Root`。全工程任务锁避免两个 Target 同时改数据库或运行 Keil。日志在 `.zed/logs/`；Keil 返回 1 可能只有警告，脚本结合日志检查错误，不把“进程启动成功”当作编译成功。
+
+## 任务快捷键
+
+需要快捷键时，在 Zed 命令面板打开 `zed: open keymap`（Windows 默认 `%APPDATA%/Zed/keymap.json`），把下面这个对象合并到顶层数组。保留已有绑定，并把 `task_name` 换成当前工程 `.zed/tasks.json` 中对应的完整 `label`；多 Target 时先确认 F8 应下载哪个 Target。快捷键是用户配置，Setup 不自动覆盖。
+
+```json
+{
+  "context": "Editor && mode == full",
+  "bindings": {
+    "f7": ["task::Spawn", { "task_name": "Keil: Build [voice_checkpointe_app]" }],
+    "f8": ["task::Spawn", { "task_name": "Keil: Flash [voice_checkpointe_app]" }]
+  }
+}
+```
+
+F7 只编译；F8 下载已有构建产物，不先编译。编辑器中的 F8 会覆盖 Windows 默认的「跳到下一条诊断」。绑定指向指定 Target，不跟随 Database 任务切换；换工程或目标后核对绑定再下载。配置时只检查任务名及动作，不实际触发 F8。
+
+F8 在任务终端立即显示开始，每 2 秒检查 Keil 下载日志；有新内容就显示，没有就报告已等待多久。阶段和百分比只显示 Keil 实际写入日志的内容；成功仍由退出码和最终日志确认。
+
+Build、Rebuild 和 Flash 任务用 `show_summary: false` 和 `show_command: false` 隐藏 Zed 追加的任务摘要与命令行，让 Keil 结果留在终端末尾。Setup 生成这三类任务时会写入这两个字段。
 
 ## 检查报错
 

@@ -23,7 +23,7 @@ description: 按用户的 Keil C/H 模板新建自研 C 源文件和头文件，
 
 - 保护宏的 `#define` 行仅保留宏名，不追加 `/*end of 文件名*/` 等文件结束注释；文件结束注释只放在文件末尾。
 
-- `@brief` 需要换行时，续行保留注释星号，并将正文对齐到上一行说明文字的起始列，不紧贴星号；仍遵循 80 列目标。格式化时保留这一文件头布局，必要时仅格式化文件头以后的代码范围。
+- 新建 C/H 文件每行以 100 列为目标。`@brief` 超过列宽时换行，续行保留注释星号，并将正文对齐到上一行说明文字的起始列，不紧贴星号。格式化时保留这一文件头布局，必要时仅格式化文件头以后的代码范围。
 
 - 分区标题统一小写，包括 includes、private functions、exported functions 及 define to prevent recursive inclusion；保留分隔线和分区顺序。
 - include 行不生成解释头文件名称的模板注释，例如 stdint lib header file、stddef lib header file。
